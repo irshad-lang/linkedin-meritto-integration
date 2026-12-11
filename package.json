@@ -1,0 +1,21 @@
+{
+  "name": "linkedin-meritto-integration",
+  "version": "1.0.0",
+  "private": true,
+  "description": "LinkedIn Lead Gen webhook to Meritto CRM integration",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "worker": "node src/workers/lead.worker.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "express": "^5.1.0",
+    "helmet": "^8.1.0",
+    "mysql2": "^3.14.1",
+    "pino": "^9.7.0"
+  }
+}
