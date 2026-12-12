@@ -30,7 +30,9 @@ function normalizePhone(phone, configuredDialCode) {
 }
 
 function createMerittoBody(lead) {
-  const name = typeof lead.name === 'string' ? lead.name.trim() : '';
+  const name = typeof lead.name === 'string' ? lead.name.trim() :
+    [lead.firstName, lead.lastName].filter((part) => typeof part === 'string' && part.trim())
+      .map((part) => part.trim()).join(' ');
   const email = typeof lead.email === 'string' ? lead.email.trim().toLowerCase() : '';
   if (!name) throw new AppError('LEAD_NAME_MISSING', 'LinkedIn lead is missing a name');
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
@@ -38,7 +40,7 @@ function createMerittoBody(lead) {
   }
   const phone = normalizePhone(lead.phone, config.meritto.defaultCountryDialCode);
 
-  return {
+  const body = {
     name,
     email,
     country_dial_code: phone.countryDialCode,
@@ -47,6 +49,8 @@ function createMerittoBody(lead) {
     source: config.meritto.source,
     campaign: config.meritto.campaign
   };
+  if (typeof lead.city === 'string' && lead.city.trim()) body.city = lead.city.trim();
+  return body;
 }
 
 async function sendToMeritto(lead, runRequest = (_email, send) => send()) {
@@ -87,7 +91,8 @@ async function postLead(url, body) {
   }
 
   if (response.status === 429) {
-    throw new AppError('MERITTO_HTTP_429', 'Meritto rate limit reached', { retryable: true });
+    throw new AppError('MERITTO_OUTCOME_UNKNOWN',
+      'Meritto returned HTTP 429; CRM outcome requires reconciliation', { ambiguous: true });
   }
   if (response.status >= 500) {
     throw new AppError(

@@ -65,3 +65,76 @@ test('MySQL worker retries and recovers expired leases safely', {
     await pool.end();
   }
 });
+
+test('TiDB concurrently claims a single isolated synthetic queue record once', {
+  skip: process.env.RUN_TIDB_RELIABILITY_TESTS !== 'true'
+}, async (t) => {
+  const crypto = require('node:crypto');
+  const { pool } = require('../src/config/database');
+  const { claimNextJob } = require('../src/workers/worker.service');
+  const originalGetConnection = pool.getConnection;
+  const table = `linkedin_claim_test_${crypto.randomBytes(12).toString('hex')}`;
+  const marker = `tidb-claim-test-${crypto.randomUUID()}`;
+  let tableCreated = false;
+  try {
+    try {
+      const [rows] = await pool.query('SELECT TIDB_VERSION() AS version');
+      if (!/^Release Version:/m.test(String(rows[0]?.version || ''))) {
+        t.skip('Configured connection did not identify itself as TiDB');
+        return;
+      }
+    } catch (error) {
+      if (error.code === 'ER_SP_DOES_NOT_EXIST' || error.code === 'ER_UNKNOWN_FUNCTION') {
+        t.skip('Configured connection is not TiDB');
+        return;
+      }
+      throw error;
+    }
+    if (pool.pool.config.connectionLimit < 2) throw new Error('TiDB concurrency test requires at least two pool connections');
+    await pool.query(`CREATE TABLE \`${table}\` LIKE linkedin_leads`);
+    tableCreated = true;
+    const [insert] = await pool.execute(
+      `INSERT INTO \`${table}\` (event_id, linkedin_lead_id, lead_gen_form, lead_type, lead_action, status)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [marker, 'urn:li:leadGenFormResponse:synthetic', 'urn:li:versionedLeadGenForm:(urn:li:leadGenForm:1,1)', 'SPONSORED', 'CREATED', 'PENDING']
+    );
+    const id = String(insert.insertId);
+    pool.getConnection = async () => {
+      const connection = await originalGetConnection.call(pool);
+      try {
+        const [[settings]] = await connection.query('SELECT @@tidb_txn_mode AS mode');
+        if (String(settings.mode).toLowerCase() === 'optimistic') {
+          throw new Error('TiDB claim test requires pessimistic transaction mode');
+        }
+      } catch (error) {
+        connection.release();
+        throw error;
+      }
+      return {
+        query: (...args) => connection.query(...args),
+        execute: (sql, params) => connection.execute(sql.replace(/\blinkedin_leads\b/g, `\`${table}\``), params),
+        beginTransaction: () => connection.beginTransaction(),
+        commit: () => connection.commit(),
+        rollback: () => connection.rollback(),
+        release: () => connection.release()
+      };
+    };
+    const attempts = await Promise.allSettled([claimNextJob(id), claimNextJob(id)]);
+    const failed = attempts.find((attempt) => attempt.status === 'rejected');
+    if (failed) throw failed.reason;
+    const results = attempts.map((attempt) => attempt.value);
+    assert.equal(results.filter(Boolean).length, 1, 'exactly one worker must claim the record');
+    const [rows] = await pool.execute(`SELECT event_id, status, retry_count FROM \`${table}\` WHERE id = ?`, [id]);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].event_id, marker);
+    assert.equal(rows[0].status, 'PROCESSING');
+    assert.equal(Number(rows[0].retry_count), 1);
+  } finally {
+    pool.getConnection = originalGetConnection;
+    try {
+      if (tableCreated) await pool.query(`DROP TABLE \`${table}\``);
+    } finally {
+      await pool.end();
+    }
+  }
+});

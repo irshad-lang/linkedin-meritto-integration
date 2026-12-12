@@ -1,3 +1,4 @@
+const crypto = require('node:crypto');
 const config = require('../config/env');
 const { pool } = require('../config/database');
 const { decrypt } = require('../utils/encryption');
@@ -74,6 +75,16 @@ function leadFormIdFromUrn(urn) {
   return match[1];
 }
 
+function versionedFormFromUrn(urn) {
+  const match = typeof urn === 'string' && urn.match(
+    /^urn:li:versionedLeadGenForm:\(urn:li:leadGenForm:(\d+),\s*(\d+)\)$/
+  );
+  if (!match) {
+    throw new AppError('LINKEDIN_FORM_REFERENCE_INVALID', 'A versioned LinkedIn form reference is required');
+  }
+  return { id: match[1], version: match[2] };
+}
+
 function leadResponseIdFromUrn(urn) {
   if (typeof urn !== 'string') {
     throw new AppError('LINKEDIN_LEAD_REFERENCE_INVALID', 'LinkedIn lead reference is missing');
@@ -92,47 +103,104 @@ function textAnswer(answer) {
   return typeof text === 'string' ? text.trim() : '';
 }
 
-function mapLeadResponse(response, form) {
+function mapNormalizedLeadResponse(response, form) {
   const questions = form && form.content && form.content.questions;
-  const answers = response && response.formResponse && response.formResponse.answers;
-  if (!Array.isArray(questions) || !Array.isArray(answers)) {
+  const answers = response?.formResponse?.answers;
+  if (!Array.isArray(questions) || (answers != null && !Array.isArray(answers))) {
     throw new AppError('LINKEDIN_RESPONSE_SCHEMA_INVALID', 'LinkedIn lead response is missing question data');
   }
-
-  const answerByQuestionId = new Map(
-    answers.map((answer) => [String(answer.questionId), textAnswer(answer)])
-  );
-  const mapped = new Map();
-  for (const question of questions) {
-    if (!question || question.questionId === undefined || !question.predefinedField) continue;
-    const value = answerByQuestionId.get(String(question.questionId));
-    if (value) mapped.set(question.predefinedField, value);
+  if (!response || typeof response !== 'object') {
+    throw new AppError('LINKEDIN_RESPONSE_SCHEMA_INVALID', 'LinkedIn lead response is missing question data');
   }
-
-  const firstName = mapped.get('FIRST_NAME') || '';
-  const lastName = mapped.get('LAST_NAME') || '';
-  const email = mapped.get('EMAIL') || mapped.get('WORK_EMAIL') || '';
-  const phone = mapped.get('PHONE_NUMBER') || mapped.get('WORK_PHONE_NUMBER') || '';
-  return { name: `${firstName} ${lastName}`.trim(), email, phone };
+  const fieldsByQuestionId = new Map();
+  for (const question of questions) {
+    if (question && question.questionId != null && typeof question.predefinedField === 'string') {
+      fieldsByQuestionId.set(String(question.questionId), question.predefinedField);
+    }
+  }
+  const mapped = new Map();
+  for (const answer of answers || []) {
+    if (!answer || answer.questionId == null) continue;
+    const field = fieldsByQuestionId.get(String(answer.questionId));
+    const value = textAnswer(answer);
+    if (field && value) mapped.set(field, value);
+  }
+  return {
+    firstName: mapped.get('FIRST_NAME') || '',
+    lastName: mapped.get('LAST_NAME') || '',
+    email: mapped.get('EMAIL') || mapped.get('WORK_EMAIL') || '',
+    phone: mapped.get('PHONE_NUMBER') || mapped.get('WORK_PHONE_NUMBER') || '',
+    city: mapped.get('CITY') || ''
+  };
 }
 
-async function fetchLead(leadUrn, formUrn) {
+function mapLeadResponse(response, form) {
+  const lead = mapNormalizedLeadResponse(response, form);
+  return { name: `${lead.firstName} ${lead.lastName}`.trim(), email: lead.email, phone: lead.phone };
+}
+
+const formCache = new Map();
+const formCacheTtlMs = 5 * 60 * 1000;
+const formCacheMaxEntries = 100;
+
+async function getVersionedForm(reference, token) {
+  const key = `${crypto.createHash('sha256').update(token).digest('hex')}:${config.linkedin.apiVersion}:${reference.id}:${reference.version}`;
+  const cached = formCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) return cached.promise;
+  formCache.delete(key);
+  const promise = (async () => {
+    const form = await linkedinGet(`https://api.linkedin.com/rest/leadForms/${reference.id}`, token);
+    if (String(form?.versionId) !== reference.version) {
+      throw new AppError('LINKEDIN_FORM_VERSION_MISMATCH', 'LinkedIn returned a different form version');
+    }
+    if (!Array.isArray(form?.content?.questions)) {
+      throw new AppError('LINKEDIN_RESPONSE_SCHEMA_INVALID', 'LinkedIn form is missing question data');
+    }
+    return form;
+  })();
+  formCache.set(key, { promise, expiresAt: Date.now() + formCacheTtlMs });
+  if (formCache.size > formCacheMaxEntries) formCache.delete(formCache.keys().next().value);
+  try {
+    return await promise;
+  } catch (error) {
+    if (formCache.get(key)?.promise === promise) formCache.delete(key);
+    throw error;
+  }
+}
+
+async function fetchNormalizedLead(leadUrn, formUrn, options = {}) {
   const token = await getAccessToken();
   const leadId = leadResponseIdFromUrn(leadUrn);
-  const formId = leadFormIdFromUrn(formUrn);
+  const reference = versionedFormFromUrn(formUrn);
   const baseUrl = 'https://api.linkedin.com/rest';
   const [response, form] = await Promise.all([
     linkedinGet(`${baseUrl}/leadFormResponses/${encodeURIComponent(leadId)}`, token),
-    linkedinGet(`${baseUrl}/leadForms/${encodeURIComponent(formId)}`, token)
+    getVersionedForm(reference, token)
   ]);
-  return mapLeadResponse(response, form);
+  if (options.requireTestLead && response?.testLead !== true) {
+    throw new AppError('LINKEDIN_NOT_TEST_LEAD', 'LinkedIn did not identify this response as a test lead');
+  }
+  if (response?.versionedLeadGenFormUrn) {
+    const actual = versionedFormFromUrn(response.versionedLeadGenFormUrn);
+    if (actual.id !== reference.id || actual.version !== reference.version) {
+      throw new AppError('LINKEDIN_FORM_VERSION_MISMATCH', 'LinkedIn response references a different form version');
+    }
+  }
+  return mapNormalizedLeadResponse(response, form);
+}
+
+async function fetchLead(leadUrn, formUrn) {
+  const lead = await fetchNormalizedLead(leadUrn, formUrn);
+  return { name: `${lead.firstName} ${lead.lastName}`.trim(), email: lead.email, phone: lead.phone };
 }
 
 module.exports = {
   getAccessToken,
   linkedinGet,
   fetchLead,
+  fetchNormalizedLead,
   leadFormIdFromUrn,
   leadResponseIdFromUrn,
-  mapLeadResponse
+  mapLeadResponse,
+  mapNormalizedLeadResponse
 };

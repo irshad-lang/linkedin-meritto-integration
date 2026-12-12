@@ -10,6 +10,15 @@ function integer (name, fallback, min, max) {
   return value
 }
 
+function boolean (name, fallback) {
+  const raw = process.env[name]
+  if (raw === undefined || raw === '') return fallback
+  if (!['true', 'false'].includes(raw.toLowerCase())) {
+    throw new Error(`${name} must be set to true or false`)
+  }
+  return raw.toLowerCase() === 'true'
+}
+
 const config = {
   nodeEnv: process.env.NODE_ENV || 'development',
   port: integer('PORT', 3000, 1, 65535),
@@ -50,6 +59,7 @@ const config = {
       process.env.MERITTO_DEFAULT_COUNTRY_DIAL_CODE || '+91'
   },
   worker: {
+    enabled: boolean('ENABLE_LEAD_WORKER', false),
     concurrency: integer('WORKER_CONCURRENCY', 3, 1, 20),
     pollIntervalMs: integer('WORKER_POLL_INTERVAL_MS', 5000, 250, 300000),
     leaseSeconds: integer('WORKER_LEASE_SECONDS', 120, 10, 3600),

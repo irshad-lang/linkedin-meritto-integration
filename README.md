@@ -7,7 +7,7 @@ The app is not deployed or claimed production-ready until real LinkedIn and Meri
 ## Requirements
 
 - Node.js 20 or newer
-- MySQL 8.0 or newer (the worker uses `FOR UPDATE SKIP LOCKED`)
+- MySQL 8.0 or TiDB with transactions and `SELECT ... FOR UPDATE`
 - LinkedIn app with the approved Lead Sync API product/permission
 - Meritto API credentials for a test account
 
@@ -40,14 +40,15 @@ The MySQL client supports TLS with `DATABASE_SSL=true` and an optional trusted C
    npm test
    ```
 
-4. Start the API and worker in separate terminals:
+4. Start the API:
 
    ```powershell
    npm start
-   npm run worker
    ```
 
 5. Open `http://localhost:3000/auth/linkedin` to authorize the app. The redirect URI must exactly match the URI registered in LinkedIn. Token expiration is stored; expired tokens require a new authorization because no refresh flow is assumed.
+
+The regular worker is disabled by default (`ENABLE_LEAD_WORKER=false`). Only after reviewing the entire eligible queue, set `ENABLE_LEAD_WORKER=true` in the worker's environment and run `npm run worker` to process it. The single-test-lead command below works with the regular worker disabled.
 
 ## Endpoints
 
@@ -59,7 +60,7 @@ The MySQL client supports TLS with `DATABASE_SSL=true` and an optional trusted C
 - `POST /webhooks/linkedin` — validates `X-LI-Signature` against the exact raw body and durably stores/deduplicates notifications before responding.
 - `POST /admin/leads/:id/retry` — manually retries a failed job with `x-admin-api-key`. Meritto outcomes marked ambiguous are blocked from automatic/manual requeue until reconciled.
 
-`POST /webhooks/linkedin` records both `CREATED` and `DELETED` notifications as `IGNORED`, so the worker does not send these new records to Meritto. Existing `PENDING` or `PROCESSING` records may still be processed: stop any running worker while testing. `IGNORED` records are not automatically replayed later.
+New `CREATED` notifications are stored as `PENDING`; `DELETED` notifications remain `IGNORED`. Existing `IGNORED` records are not automatically replayed. A running worker can process any eligible pending lead, including older records. Keep regular workers stopped while testing.
 
 ## Meritto mapping
 
@@ -71,6 +72,7 @@ The POST request body is built dynamically from LinkedIn form answers and matche
   "email": "test12345@gmail.com",
   "country_dial_code": "+91",
   "mobile": "9897223000",
+  "city": "Delhi",
   "search_criteria": "email",
   "source": "LinkedIn",
   "campaign": "LinkedIn Test Campaign"
@@ -79,7 +81,11 @@ The POST request body is built dynamically from LinkedIn form answers and matche
 
 The sample values above are for documentation/tests only. The worker never uses them as production lead data. `source` and `campaign` are configurable through `MERITTO_SOURCE` and `MERITTO_CAMPAIGN`. The default dial code is configurable; international numbers not matching it are rejected rather than silently misattributed.
 
-An explicit Meritto `429` is retried. A timeout, network failure, or `5xx` after sending is marked `MERITTO_OUTCOME_UNKNOWN` and is not retried automatically: the CRM may have accepted the lead before the response was lost. Reconcile this record in Meritto before deciding how to proceed. This is safer than assuming undocumented idempotency behavior.
+For an isolated test, after stopping all regular workers and confirming the selected queue ID is a `PENDING` LinkedIn test lead, run `node src/workers/lead.worker.js --test-lead-id <queue-id>`. This claims only that eligible record and checks LinkedIn's `testLead` flag before contacting Meritto. It does not select `IGNORED` records or retry other queue entries. Confirm the `city` field is available in the account's Meritto lead metadata before a live test.
+
+To verify concurrent claims against the configured TiDB database, with at least two pool connections and permission to create and drop an isolated test table, run `$env:RUN_TIDB_RELIABILITY_TESTS='true'; node --test test/database-reliability.test.js`. The test checks that the server is TiDB before creating a uniquely named table copied from the queue schema, inserts one synthetic row there, and drops that table afterward. Use the same database target and transaction settings as the deployment; a MySQL connection is skipped and does not verify TiDB. Check for and remove the uniquely named test table if the process is interrupted before cleanup.
+
+A Meritto `429`, timeout, network failure, or `5xx` after sending is marked `MERITTO_OUTCOME_UNKNOWN` and is not retried automatically: the CRM may have accepted the lead. Reconcile this record in Meritto before deciding how to proceed.
 
 Meritto matches existing leads by primary email. Workers sharing a MySQL server serialize writes for the same normalized email so concurrent submissions do not race to create a record. A completed sync requires Meritto to confirm a lead ID. A phone number shared across different emails does not identify a duplicate under this matching rule.
 
@@ -96,7 +102,7 @@ LinkedIn requires a publicly reachable HTTPS webhook for registration; plain loc
 - MySQL unique event keys follow LinkedIn's documented `leadGenFormResponse` + `occurredAt` deduplication scheme.
 - The worker claims jobs with short transactions, leases, bounded concurrency, and lease-token guarded updates. Expired claims can be recovered by another worker. A durable marker prevents recovery from automatically resending a job if a worker crashed after starting a Meritto request.
 - The worker processes individual leads, up to `WORKER_CONCURRENCY` at once (default 3 per worker process). It does not send a batch request to Meritto; additional jobs wait in MySQL.
-- Retryable LinkedIn/network/429 failures use capped exponential backoff with jitter; permanent validation/auth failures are retained for investigation.
+- Retryable LinkedIn network and throttling failures use capped exponential backoff with jitter; uncertain Meritto outcomes require reconciliation.
 - Logs intentionally omit request bodies, secrets, and lead PII. Database error logs contain only error codes.
 - Keep MySQL and host clocks synchronized; database timestamps use UTC.
 - Before any deployment, configure HTTPS, secrets management, database backups, process supervision, resource limits, monitoring/alerts, and a tested recovery procedure. Do not expose the admin retry key over plain HTTP.

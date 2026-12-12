@@ -1,15 +1,16 @@
 const crypto = require('node:crypto');
 const config = require('../config/env');
 const { pool, withTransactionRetry, executeWithDeadlockRetry } = require('../config/database');
-const { fetchLead } = require('../services/linkedin.service');
+const { fetchNormalizedLead } = require('../services/linkedin.service');
 const { sendToMeritto } = require('../services/meritto.service');
 const { AppError } = require('../utils/errors');
 const logger = require('../utils/logger');
 
 const delay = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
-async function claimNextJob() {
+async function claimNextJob(onlyId) {
   return withTransactionRetry(async (connection) => {
+    if (onlyId === undefined) {
     await connection.execute(
       `UPDATE linkedin_leads
        SET status = 'FAILED', locked_until = NULL, lease_token = NULL,
@@ -28,20 +29,22 @@ async function claimNextJob() {
          AND retry_count >= ?`,
       [config.worker.maxAttempts]
     );
+    }
 
     const [rows] = await connection.execute(
       `SELECT id, linkedin_lead_id, lead_gen_form, retry_count
        FROM linkedin_leads
-       WHERE (status = 'PENDING'
+       WHERE ((status = 'PENDING'
               AND (next_retry_at IS NULL OR next_retry_at <= UTC_TIMESTAMP()))
           OR (status = 'PROCESSING'
               AND locked_until < UTC_TIMESTAMP()
               AND meritto_request_started_at IS NULL
-              AND retry_count < ?)
+              AND retry_count < ?))
+         ${onlyId === undefined ? '' : "AND id = ? AND status = 'PENDING'"}
        ORDER BY created_at ASC
        LIMIT 1
-       FOR UPDATE SKIP LOCKED`,
-      [config.worker.maxAttempts]
+       FOR UPDATE`,
+      onlyId === undefined ? [config.worker.maxAttempts] : [config.worker.maxAttempts, onlyId]
     );
     if (!rows.length) return null;
 
@@ -192,10 +195,10 @@ async function markFailure(job, error) {
   }
 }
 
-async function processJob(job) {
+async function processJob(job, options = {}) {
   const startedAt = Date.now();
   try {
-    const lead = await fetchLead(job.leadUrn, job.formUrn);
+    const lead = await fetchNormalizedLead(job.leadUrn, job.formUrn, options);
     await sendToMeritto(lead, (email, send) => sendUnderEmailLock(job, email, send));
     let updated;
     try {
@@ -214,6 +217,7 @@ async function processJob(job) {
     } else {
       logger.warn({ operation: 'lead_lease_lost', leadId: job.id });
     }
+    return updated;
   } catch (error) {
     try {
       await markFailure(job, error);
@@ -225,6 +229,7 @@ async function processJob(job) {
       });
       throw updateError;
     }
+    return false;
   }
 }
 

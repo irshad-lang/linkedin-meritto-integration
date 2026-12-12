@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
+const { spawnSync } = require('node:child_process');
 const config = require('../src/config/env');
 const {
   parseNotification,
@@ -13,9 +14,11 @@ const {
 } = require('../src/controllers/auth.controller');
 const {
   fetchLead,
+  fetchNormalizedLead,
   leadFormIdFromUrn,
   leadResponseIdFromUrn,
-  mapLeadResponse
+  mapLeadResponse,
+  mapNormalizedLeadResponse
 } = require('../src/services/linkedin.service');
 const {
   createMerittoBody,
@@ -100,7 +103,7 @@ test('webhook HTTP route handles GET challenge and signed POST notifications sep
   let inserts = 0;
   pool.execute = async (query, params) => {
     if (query.startsWith('SELECT event_id')) return [[{ event_id: params[0] }], []];
-    assert.equal(params[5], 'IGNORED');
+    assert.equal(params[5], 'PENDING');
     inserts += 1;
     if (inserts > 1) throw Object.assign(new Error('duplicate'), { code: 'ER_DUP_ENTRY' });
     return [{ affectedRows: 1 }, []];
@@ -183,7 +186,7 @@ test('verified LinkedIn notification is persisted and duplicate events are ackno
     config.linkedin.clientSecret = secret;
     pool.execute = async (query, params) => {
       if (query.startsWith('SELECT event_id')) return [[{ event_id: `${payload.leadGenFormResponse}_${payload.occurredAt}` }], []];
-      assert.equal(params[5], 'IGNORED');
+      assert.equal(params[5], 'PENDING');
       insertCount += 1;
       if (insertCount > 1) throw Object.assign(new Error('duplicate'), { code: 'ER_DUP_ENTRY' });
       return [{ affectedRows: 1 }, []];
@@ -330,6 +333,29 @@ test('LinkedIn answers map to Meritto fields using LinkedIn predefined field IDs
   });
 });
 
+test('normalized answers use question IDs regardless of order and ignore missing or unknown answers', () => {
+  const form = { content: { questions: [
+    { questionId: 101, predefinedField: 'CITY' },
+    { questionId: 102, predefinedField: 'FIRST_NAME' },
+    { questionId: 103, predefinedField: 'LAST_NAME' },
+    { questionId: 104, predefinedField: 'EMAIL' },
+    { questionId: 105, predefinedField: 'PHONE_NUMBER' }
+  ] } };
+  const answer = (questionId, value) => ({ questionId, answerDetails: { textQuestionAnswer: { answer: value } } });
+  const result = mapNormalizedLeadResponse({ formResponse: { answers: [
+    answer(105, ' 9871000000 '), answer(999, 'ignored'), answer(104, 'test@example.com'),
+    answer(103, 'Ali'), null, answer(102, 'Aman'), answer(101, 'Delhi')
+  ] } }, form);
+  assert.deepEqual(result, { firstName: 'Aman', lastName: 'Ali', email: 'test@example.com', phone: '9871000000', city: 'Delhi' });
+  assert.deepEqual(mapNormalizedLeadResponse({ formResponse: { answers: [
+    answer(102, null), { questionId: 104 }, answer(999, 'unknown')
+  ] } }, form), { firstName: '', lastName: '', email: '', phone: '', city: '' });
+  assert.deepEqual(mapNormalizedLeadResponse({ formResponse: null }, form),
+    { firstName: '', lastName: '', email: '', phone: '', city: '' });
+  assert.equal(mapNormalizedLeadResponse({ formResponse: { answers: [answer(302, 'Another')] } },
+    { content: { questions: [{ questionId: 302, predefinedField: 'FIRST_NAME' }] } }).firstName, 'Another');
+});
+
 test('Meritto request body matches the confirmed request shape and configurable attribution', () => {
   const body = createMerittoBody({
     name: 'Test LinkedIn Lead',
@@ -383,7 +409,7 @@ test('Meritto success sends the exact mapped body and expected credential header
     }
   });
 
-test('Meritto throttling is retryable; timeouts and unconfirmed responses are ambiguous', async () => {
+test('Meritto throttling, timeouts and unconfirmed responses require reconciliation', async () => {
     const oldFetch = global.fetch;
     const oldSecretKey = config.meritto.secretKey;
     const oldAccessKey = config.meritto.accessKey;
@@ -397,8 +423,9 @@ test('Meritto throttling is retryable; timeouts and unconfirmed responses are am
     try {
       global.fetch = async () => new Response('', { status: 429 });
       await assert.rejects(sendToMeritto(lead), (error) => {
-        assert.equal(error.code, 'MERITTO_HTTP_429');
-        assert.equal(error.retryable, true);
+        assert.equal(error.code, 'MERITTO_OUTCOME_UNKNOWN');
+        assert.equal(error.ambiguous, true);
+        assert.equal(error.retryable, false);
         return true;
       });
       global.fetch = async () => {
@@ -421,6 +448,47 @@ test('Meritto throttling is retryable; timeouts and unconfirmed responses are am
       config.meritto.accessKey = oldAccessKey;
     }
   });
+
+test('regular worker without arguments exits disabled before connecting to the database', () => {
+  const result = spawnSync(process.execPath, ['src/workers/lead.worker.js'], {
+    cwd: require('node:path').resolve(__dirname, '..'),
+    env: { ...process.env, ENABLE_LEAD_WORKER: '', NODE_ENV: 'development', DATABASE_HOST: 'invalid.invalid' },
+    encoding: 'utf8', timeout: 5000
+  });
+  assert.equal(result.status, 0);
+  assert.match(result.stdout, /worker_disabled/);
+});
+
+test('targeted CLI works while regular worker is disabled and requires a test lead', () => {
+  const source = `
+    const Module = require('node:module');
+    const original = Module._load;
+    const config = { worker: { enabled: false }, nodeEnv: 'development', validateProductionConfig() {} };
+    const pool = { async query() {}, async end() {} };
+    Module._load = function(request, parent, isMain) {
+      if (request === '../config/env') return config;
+      if (request === '../config/database') return { pool };
+      if (request === '../utils/encryption') return { assertEncryptionKey() {} };
+      if (request === '../utils/logger') return { info() {}, warn() {}, fatal() {} };
+      if (request === './worker.service') return {
+        runWorker() { throw new Error('regular worker must not start'); },
+        async claimNextJob(id) { if (id !== '42') throw new Error('wrong ID'); return { id }; },
+        async processJob(job, options) {
+          if (job.id !== '42' || options.requireTestLead !== true) throw new Error('test guard missing');
+          process.stdout.write('targeted-ok'); return true;
+        }
+      };
+      return original.apply(this, arguments);
+    };
+    process.argv = [process.execPath, 'lead.worker.js', '--test-lead-id', '42'];
+    require('./src/workers/lead.worker.js');
+  `;
+  const result = spawnSync(process.execPath, ['-e', source], {
+    cwd: require('node:path').resolve(__dirname, '..'), encoding: 'utf8', timeout: 5000
+  });
+  assert.equal(result.status, 0);
+  assert.equal(result.stdout, 'targeted-ok');
+});
 
 test('worker records that Meritto outcome is unknown without scheduling a blind retry', async () => {
     const oldExecute = pool.execute;
@@ -544,6 +612,7 @@ test('CRM success followed by database failure requires reconciliation', async (
       ] }
     }));
     if (String(url).includes('leadForms')) return new Response(JSON.stringify({
+      versionId: 1,
       content: { questions: [
         { questionId: 1, predefinedField: 'FIRST_NAME' },
         { questionId: 2, predefinedField: 'EMAIL' },
@@ -599,6 +668,7 @@ test('LinkedIn response fetching calls documented API paths and maps lead attrib
         }), { status: 200 });
       }
       return new Response(JSON.stringify({
+        versionId: 1,
         content: {
           questions: [
             { questionId: 1, predefinedField: 'FIRST_NAME' },
@@ -630,6 +700,137 @@ test('LinkedIn response fetching calls documented API paths and maps lead attrib
       config.linkedin.apiVersion = oldVersion;
     }
   });
+
+test('normalized retrieval caches by form and version and rejects a mismatched version', async () => {
+  const oldFetch = global.fetch;
+  const oldExecute = pool.execute;
+  const oldKey = config.linkedin.tokenEncryptionKey;
+  const oldVersion = config.linkedin.apiVersion;
+  config.linkedin.tokenEncryptionKey = crypto.randomBytes(32).toString('base64');
+  config.linkedin.apiVersion = '202611';
+  const encryptedToken = encrypt(crypto.randomUUID());
+  pool.execute = async () => [[{ encrypted_access_token: encryptedToken,
+    access_token_expires_at: new Date(Date.now() + 3600000) }], []];
+  let formRequests = 0;
+  let version = 1;
+  global.fetch = async (url) => {
+    if (String(url).includes('/leadFormResponses/')) {
+      return Response.json({ formResponse: { answers: [
+        { questionId: 200, answerDetails: { textQuestionAnswer: { answer: 'Delhi' } } }
+      ] } });
+    }
+    formRequests += 1;
+    return Response.json({ versionId: version, content: { questions: [
+      { questionId: 200, predefinedField: 'CITY' }
+    ] } });
+  };
+  const leadUrn = 'urn:li:leadGenFormResponse:cache-test';
+  const form = (v) => `urn:li:versionedLeadGenForm:(urn:li:leadGenForm:7389,${v})`;
+  try {
+    const results = await Promise.all([fetchNormalizedLead(leadUrn, form(1)), fetchNormalizedLead(leadUrn, form(1))]);
+    assert.equal(results[0].city, 'Delhi');
+    assert.equal(results[1].city, 'Delhi');
+    assert.equal(formRequests, 1);
+    await assert.rejects(fetchNormalizedLead(leadUrn, form(2)), { code: 'LINKEDIN_FORM_VERSION_MISMATCH' });
+    assert.equal(formRequests, 2);
+    version = 2;
+    assert.equal((await fetchNormalizedLead(leadUrn, form(2))).city, 'Delhi');
+    assert.equal(formRequests, 3);
+    await assert.rejects(fetchNormalizedLead(leadUrn, 'urn:li:leadGenForm:7389'), { code: 'LINKEDIN_FORM_REFERENCE_INVALID' });
+  } finally {
+    global.fetch = oldFetch;
+    pool.execute = oldExecute;
+    config.linkedin.tokenEncryptionKey = oldKey;
+    config.linkedin.apiVersion = oldVersion;
+  }
+});
+
+test('targeted claim selects only the requested pending row and performs no queue-wide recovery', async () => {
+  const oldGetConnection = pool.getConnection;
+  const statements = [];
+  const connection = {
+    async query() {}, async beginTransaction() {}, async commit() {}, async rollback() {}, release() {},
+    async execute(query, params) {
+      statements.push({ query, params });
+      if (query.includes('SELECT id, linkedin_lead_id')) return [[], []];
+      throw new Error('unexpected queue mutation');
+    }
+  };
+  pool.getConnection = async () => connection;
+  try {
+    assert.equal(await claimNextJob('123'), null);
+    assert.equal(statements.length, 1);
+    assert.match(statements[0].query, /AND id = \? AND status = 'PENDING'/);
+    assert.equal(statements[0].params[1], '123');
+    assert.doesNotMatch(statements[0].query, /SKIP LOCKED/);
+  } finally { pool.getConnection = oldGetConnection; }
+});
+
+test('test lead processing sends normalized fields and records success only after CRM confirmation', async () => {
+  const previous = { fetch: global.fetch, execute: pool.execute, getConnection: pool.getConnection,
+    key: config.linkedin.tokenEncryptionKey, version: config.linkedin.apiVersion,
+    secret: config.meritto.secretKey, access: config.meritto.accessKey };
+  config.linkedin.tokenEncryptionKey = crypto.randomBytes(32).toString('base64');
+  config.linkedin.apiVersion = '202611';
+  config.meritto.secretKey = 'mock-secret';
+  config.meritto.accessKey = 'mock-access';
+  const encryptedToken = encrypt(crypto.randomUUID());
+  let confirmed = false;
+  let crmCalls = 0;
+  let testLead = true;
+  let status;
+  pool.execute = async (query, params) => {
+    if (query.includes('FROM linkedin_oauth_tokens')) return [[{ encrypted_access_token: encryptedToken,
+      access_token_expires_at: new Date(Date.now() + 3600000) }], []];
+    if (query.includes("SET status = 'SUCCESS'")) { assert.equal(confirmed, true); status = 'SUCCESS'; }
+    if (query.includes('SET status = ?')) status = params[0];
+    return [{ affectedRows: 1 }, []];
+  };
+  pool.getConnection = async () => ({
+    async execute(query) {
+      if (query.includes('GET_LOCK')) return [[{ acquired: 1 }], []];
+      if (query.includes('RELEASE_LOCK')) return [[{ released: 1 }], []];
+      return [{ affectedRows: 1 }, []];
+    }, release() {}, destroy() {}
+  });
+  global.fetch = async (url, options) => {
+    if (String(url).includes('/leadFormResponses/')) return Response.json({ testLead, formResponse: { answers: [
+      { questionId: 1, answerDetails: { textQuestionAnswer: { answer: 'Test' } } },
+      { questionId: 2, answerDetails: { textQuestionAnswer: { answer: 'User' } } },
+      { questionId: 3, answerDetails: { textQuestionAnswer: { answer: 'test@example.com' } } },
+      { questionId: 4, answerDetails: { textQuestionAnswer: { answer: '9897223000' } } },
+      { questionId: 5, answerDetails: { textQuestionAnswer: { answer: 'Delhi' } } }
+    ] } });
+    if (String(url).includes('/leadForms/')) return Response.json({ versionId: 1, content: { questions: [
+      { questionId: 1, predefinedField: 'FIRST_NAME' }, { questionId: 2, predefinedField: 'LAST_NAME' },
+      { questionId: 3, predefinedField: 'EMAIL' }, { questionId: 4, predefinedField: 'PHONE_NUMBER' },
+      { questionId: 5, predefinedField: 'CITY' }
+    ] } });
+    crmCalls += 1;
+    assert.deepEqual(JSON.parse(options.body), { name: 'Test User', email: 'test@example.com',
+      country_dial_code: '+91', mobile: '9897223000', search_criteria: 'email',
+      source: config.meritto.source, campaign: config.meritto.campaign, city: 'Delhi' });
+    confirmed = true;
+    return Response.json({ status: true, data: { lead_id: 'mock-lead-id' } });
+  };
+  const job = { id: 42, leaseToken: 'test-lease', attempt: 1,
+    leadUrn: 'urn:li:leadGenFormResponse:test-one',
+    formUrn: 'urn:li:versionedLeadGenForm:(urn:li:leadGenForm:9898,1)' };
+  try {
+    assert.equal(await processJob(job, { requireTestLead: true }), true);
+    assert.equal(status, 'SUCCESS');
+    assert.equal(crmCalls, 1);
+    testLead = false;
+    status = undefined;
+    assert.equal(await processJob(job, { requireTestLead: true }), false);
+    assert.equal(status, 'FAILED');
+    assert.equal(crmCalls, 1);
+  } finally {
+    global.fetch = previous.fetch; pool.execute = previous.execute; pool.getConnection = previous.getConnection;
+    config.linkedin.tokenEncryptionKey = previous.key; config.linkedin.apiVersion = previous.version;
+    config.meritto.secretKey = previous.secret; config.meritto.accessKey = previous.access;
+  }
+});
 
 test('Meritto mapping rejects international numbers for a different configured country', () => {
   assert.throws(() => normalizePhone('+14155552671', '+91'), {
