@@ -7,6 +7,8 @@ const { AppError } = require('./utils/errors');
 const logger = require('./utils/logger');
 const authRoutes = require('./routes/auth.routes');
 const linkedinRoutes = require('./routes/linkedin.routes');
+const { fetchNormalizedLead } = require('./services/linkedin.service');
+const { claimNextJob, processJob } = require('./workers/worker.service');
 
 const app = express();
 app.disable('x-powered-by');
@@ -55,7 +57,6 @@ app.get('/health/db', async (req, res) => {
 
 app.use('/auth', authRoutes);
 app.use('/webhooks', linkedinRoutes);
-app.use(express.json({ limit: '16kb' }));
 
 function sameSecret(left, right) {
   if (!left || !right) return false;
@@ -63,6 +64,76 @@ function sameSecret(left, right) {
   const b = crypto.createHash('sha256').update(right).digest();
   return crypto.timingSafeEqual(a, b);
 }
+
+const failedTestAuth = new Map();
+let authenticatedWindow = 0;
+let authenticatedAttempts = 0;
+
+function authorizeTestEndpoint(req, res, next) {
+  res.set('Cache-Control', 'no-store');
+  const now = Date.now();
+  if (!/^[a-f0-9]{64}$/.test(config.internalTestSecret) || new Set(config.internalTestSecret).size < 12) {
+    return res.status(503).json({ error: 'test_endpoint_not_configured' });
+  }
+  if (!sameSecret(req.get('x-internal-test-secret'), config.internalTestSecret)) {
+    // Do not trust forwarded headers without a configured trusted proxy chain.
+    const address = req.socket.remoteAddress || 'unknown';
+    let window = failedTestAuth.get(address);
+    if (!window || now - window.started >= 60000) {
+      window = { started: now, attempts: 0 };
+      failedTestAuth.delete(address);
+      if (failedTestAuth.size >= 1000) failedTestAuth.delete(failedTestAuth.keys().next().value);
+      failedTestAuth.set(address, window);
+    }
+    window.attempts += 1;
+    if (window.attempts > 10) {
+      res.set('Retry-After', String(Math.max(1, Math.ceil((window.started + 60000 - now) / 1000))));
+      return res.status(429).json({ error: 'rate_limited' });
+    }
+    return res.status(401).json({ error: 'unauthorized' });
+  }
+  if (now - authenticatedWindow >= 60000) {
+    authenticatedWindow = now;
+    authenticatedAttempts = 0;
+  }
+  authenticatedAttempts += 1;
+  if (authenticatedAttempts > 20) {
+    res.set('Retry-After', String(Math.max(1, Math.ceil((authenticatedWindow + 60000 - now) / 1000))));
+    return res.status(429).json({ error: 'rate_limited' });
+  }
+  return next();
+}
+
+app.post('/internal/test/process-lead', authorizeTestEndpoint, express.json({ limit: '16kb' }), async (req, res) => {
+  const value = req.body?.queueId;
+  if (typeof value !== 'string' || !/^[1-9]\d{0,15}$/.test(value) || BigInt(value) > BigInt(Number.MAX_SAFE_INTEGER) ||
+      !req.body || Object.keys(req.body).length !== 1) {
+    return res.status(400).json({ error: 'invalid_queue_id' });
+  }
+  const id = Number(value);
+  const [rows] = await pool.execute(
+    'SELECT status, linkedin_lead_id, lead_gen_form FROM linkedin_leads WHERE id = ?', [id]
+  );
+  if (!rows.length || rows[0].status !== 'PENDING') {
+    return res.status(409).json({ error: 'lead_not_eligible' });
+  }
+  try {
+    await fetchNormalizedLead(rows[0].linkedin_lead_id, rows[0].lead_gen_form, { requireTestLead: true });
+  } catch (error) {
+    if (error instanceof AppError && error.code === 'LINKEDIN_NOT_TEST_LEAD') {
+      return res.status(409).json({ error: 'not_test_lead' });
+    }
+    return res.status(503).json({ error: 'test_lead_verification_failed' });
+  }
+  const job = await claimNextJob(id);
+  if (!job) return res.status(409).json({ error: 'lead_not_eligible' });
+  if (!await processJob(job, { requireTestLead: true })) {
+    return res.status(502).json({ error: 'lead_processing_failed' });
+  }
+  return res.status(200).json({ processed: true });
+});
+
+app.use(express.json({ limit: '16kb' }));
 
 app.post('/admin/leads/:id/retry', async (req, res) => {
   if (!config.adminApiKey) {
@@ -101,15 +172,15 @@ app.post('/admin/leads/:id/retry', async (req, res) => {
 app.use((req, res) => res.status(404).json({ error: 'not_found' }));
 
 app.use((error, req, res, next) => {
-  const status = error.status === 413 ? 413 : 500;
+  const status = error.status === 413 ? 413 : error.type === 'entity.parse.failed' ? 400 : 500;
   logger.error({
     operation: 'http_request_failed',
     status,
-    errorCode: error.code || (status === 413 ? 'REQUEST_TOO_LARGE' : 'INTERNAL_ERROR')
+    errorCode: error.code || (status === 413 ? 'REQUEST_TOO_LARGE' : status === 400 ? 'INVALID_JSON' : 'INTERNAL_ERROR')
   });
   if (res.headersSent) return next(error);
   return res.status(status).json({
-    error: status === 413 ? 'request_too_large' : 'internal_server_error'
+    error: status === 413 ? 'request_too_large' : status === 400 ? 'invalid_json' : 'internal_server_error'
   });
 });
 

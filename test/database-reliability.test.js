@@ -99,6 +99,10 @@ test('TiDB concurrently claims a single isolated synthetic queue record once', {
       [marker, 'urn:li:leadGenFormResponse:synthetic', 'urn:li:versionedLeadGenForm:(urn:li:leadGenForm:1,1)', 'SPONSORED', 'CREATED', 'PENDING']
     );
     const id = String(insert.insertId);
+    let claimReads = 0;
+    let releaseReads;
+    let readGate;
+    let gateTimer;
     pool.getConnection = async () => {
       const connection = await originalGetConnection.call(pool);
       try {
@@ -112,7 +116,23 @@ test('TiDB concurrently claims a single isolated synthetic queue record once', {
       }
       return {
         query: (...args) => connection.query(...args),
-        execute: (sql, params) => connection.execute(sql.replace(/\blinkedin_leads\b/g, `\`${table}\``), params),
+        execute: async (sql, params) => {
+          if (sql.includes('SELECT id, linkedin_lead_id') && claimReads < 2) {
+            claimReads += 1;
+            if (!readGate) {
+              readGate = new Promise((resolve, reject) => {
+                releaseReads = resolve;
+                gateTimer = setTimeout(() => reject(new Error('Concurrent claim barrier timed out')), 10000);
+              });
+            }
+            if (claimReads === 2) {
+              clearTimeout(gateTimer);
+              releaseReads();
+            }
+            await readGate;
+          }
+          return connection.execute(sql.replace(/\blinkedin_leads\b/g, `\`${table}\``), params);
+        },
         beginTransaction: () => connection.beginTransaction(),
         commit: () => connection.commit(),
         rollback: () => connection.rollback(),
@@ -123,16 +143,28 @@ test('TiDB concurrently claims a single isolated synthetic queue record once', {
     const failed = attempts.find((attempt) => attempt.status === 'rejected');
     if (failed) throw failed.reason;
     const results = attempts.map((attempt) => attempt.value);
+    assert.equal(claimReads, 2, 'both transactions must reach the claim query');
     assert.equal(results.filter(Boolean).length, 1, 'exactly one worker must claim the record');
     const [rows] = await pool.execute(`SELECT event_id, status, retry_count FROM \`${table}\` WHERE id = ?`, [id]);
     assert.equal(rows.length, 1);
     assert.equal(rows[0].event_id, marker);
     assert.equal(rows[0].status, 'PROCESSING');
     assert.equal(Number(rows[0].retry_count), 1);
+  } catch (error) {
+    if (typeof error.code === 'string' && /^(?:ER_|E[A-Z]+|PROTOCOL_)/.test(error.code)) {
+      throw Object.assign(new Error('TiDB reliability test database operation failed'), { code: error.code });
+    }
+    throw error;
   } finally {
     pool.getConnection = originalGetConnection;
     try {
-      if (tableCreated) await pool.query(`DROP TABLE \`${table}\``);
+      if (tableCreated) {
+        try {
+          await pool.query(`DROP TABLE \`${table}\``);
+        } catch {
+          throw new Error(`Could not remove isolated test table ${table}`);
+        }
+      }
     } finally {
       await pool.end();
     }

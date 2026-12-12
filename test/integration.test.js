@@ -745,6 +745,115 @@ test('normalized retrieval caches by form and version and rejects a mismatched v
   }
 });
 
+test('internal test endpoint authenticates, limits requests, and processes only a verified test lead', async () => {
+  const app = require('../src/app');
+  const original = { fetch: global.fetch, execute: pool.execute, getConnection: pool.getConnection,
+    internal: config.internalTestSecret, key: config.linkedin.tokenEncryptionKey,
+    version: config.linkedin.apiVersion, secret: config.meritto.secretKey, access: config.meritto.accessKey };
+  config.internalTestSecret = '0123456789abcdef'.repeat(4);
+  config.linkedin.tokenEncryptionKey = crypto.randomBytes(32).toString('base64');
+  config.linkedin.apiVersion = '202611';
+  config.meritto.secretKey = 'mock-secret';
+  config.meritto.accessKey = 'mock-access';
+  const encryptedToken = encrypt(crypto.randomUUID());
+  let testLead = false;
+  let testLeadSequence = [];
+  let status = 'PENDING';
+  let claims = 0;
+  let claimed = false;
+  let crmCalls = 0;
+  let lastLookup;
+  const leadUrn = 'urn:li:leadGenFormResponse:internal-test';
+  const formUrn = 'urn:li:versionedLeadGenForm:(urn:li:leadGenForm:88888,1)';
+  pool.execute = async (query, params) => {
+    if (query.startsWith('SELECT status, linkedin_lead_id')) {
+      lastLookup = params[0];
+      if (params[0] === Number.MAX_SAFE_INTEGER) return [[], []];
+      return [[{ status, linkedin_lead_id: leadUrn, lead_gen_form: formUrn }], []];
+    }
+    if (query.includes('FROM linkedin_oauth_tokens')) return [[{ encrypted_access_token: encryptedToken,
+      access_token_expires_at: new Date(Date.now() + 3600000) }], []];
+    return [{ affectedRows: 1 }, []];
+  };
+  pool.getConnection = async () => ({
+    async query() {}, async beginTransaction() {}, async commit() {}, async rollback() {}, release() {}, destroy() {},
+    async execute(query, params) {
+      if (query.includes('SELECT id, linkedin_lead_id')) {
+        assert.equal(params[1], 42);
+        claims += 1;
+        if (claimed) return [[], []];
+        claimed = true;
+        return [[{ id: 42, linkedin_lead_id: leadUrn, lead_gen_form: formUrn, retry_count: 0 }], []];
+      }
+      if (query.includes('GET_LOCK')) return [[{ acquired: 1 }], []];
+      if (query.includes('RELEASE_LOCK')) return [[{ released: 1 }], []];
+      return [{ affectedRows: 1 }, []];
+    }
+  });
+  global.fetch = async (url) => {
+    if (String(url).includes('/leadFormResponses/')) return Response.json({ testLead: testLeadSequence.length ? testLeadSequence.shift() : testLead, formResponse: { answers: [
+      { questionId: 1, answerDetails: { textQuestionAnswer: { answer: 'Example' } } },
+      { questionId: 2, answerDetails: { textQuestionAnswer: { answer: 'test@example.com' } } },
+      { questionId: 3, answerDetails: { textQuestionAnswer: { answer: '9897223000' } } }
+    ] } });
+    if (String(url).includes('/leadForms/')) return Response.json({ versionId: 1, content: { questions: [
+      { questionId: 1, predefinedField: 'FIRST_NAME' }, { questionId: 2, predefinedField: 'EMAIL' },
+      { questionId: 3, predefinedField: 'PHONE_NUMBER' }
+    ] } });
+    crmCalls += 1;
+    return Response.json({ status: true, data: { lead_id: 'mock-lead-id' } });
+  };
+  const server = await new Promise((resolve) => {
+    const listening = app.listen(0, '127.0.0.1', () => resolve(listening));
+  });
+  const post = (body, secret = config.internalTestSecret) => original.fetch(
+    `http://127.0.0.1:${server.address().port}/internal/test/process-lead`,
+    { method: 'POST', headers: { 'content-type': 'application/json', 'x-internal-test-secret': secret }, body: JSON.stringify(body) }
+  );
+  const postRaw = (raw) => original.fetch(`http://127.0.0.1:${server.address().port}/internal/test/process-lead`,
+    { method: 'POST', headers: { 'content-type': 'application/json', 'x-internal-test-secret': config.internalTestSecret }, body: raw });
+  try {
+    config.internalTestSecret = '';
+    assert.equal((await post({ queueId: '42' }, 'wrong')).status, 503);
+    config.internalTestSecret = 'a'.repeat(64);
+    assert.equal((await post({ queueId: '42' }, 'wrong')).status, 503);
+    config.internalTestSecret = '0123456789abcdef'.repeat(4);
+    for (let i = 0; i < 10; i += 1) assert.equal((await post({ queueId: '42' }, 'wrong')).status, 401);
+    assert.equal((await post({ queueId: '42' }, 'wrong')).status, 429);
+    assert.equal((await postRaw('{')).status, 400);
+    for (const id of ['-1', '1.0', 42, '9007199254740992']) {
+      assert.equal((await post({ queueId: id })).status, 400);
+    }
+    assert.equal((await post({ queueId: '9007199254740991' })).status, 409);
+    assert.equal(lastLookup, Number.MAX_SAFE_INTEGER);
+    status = 'IGNORED';
+    assert.equal((await post({ queueId: '42' })).status, 409);
+    status = 'PENDING';
+    const nonTest = await post({ queueId: '42' });
+    assert.equal(nonTest.status, 409);
+    assert.deepEqual(await nonTest.json(), { error: 'not_test_lead' });
+    assert.equal(claims, 0);
+    assert.equal(crmCalls, 0);
+    testLeadSequence = [true, false];
+    assert.equal((await post({ queueId: '42' })).status, 502);
+    assert.equal(claims, 1);
+    assert.equal(crmCalls, 0);
+    claimed = false;
+    testLead = true;
+    const concurrent = await Promise.all([post({ queueId: '42' }), post({ queueId: '42' })]);
+    assert.deepEqual(concurrent.map((response) => response.status).sort(), [200, 409]);
+    assert.equal(claims, 3);
+    assert.equal(crmCalls, 1);
+    for (let i = 0; i < 9; i += 1) assert.equal((await post({ queueId: '0' })).status, 400);
+    assert.equal((await post({ queueId: '42' })).status, 429);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    global.fetch = original.fetch; pool.execute = original.execute; pool.getConnection = original.getConnection;
+    config.internalTestSecret = original.internal; config.linkedin.tokenEncryptionKey = original.key;
+    config.linkedin.apiVersion = original.version; config.meritto.secretKey = original.secret; config.meritto.accessKey = original.access;
+  }
+});
+
 test('targeted claim selects only the requested pending row and performs no queue-wide recovery', async () => {
   const oldGetConnection = pool.getConnection;
   const statements = [];

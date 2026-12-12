@@ -66,6 +66,7 @@ const config = {
     maxAttempts: integer('MAX_RETRY_ATTEMPTS', 5, 1, 20)
   },
   httpTimeoutMs: integer('HTTP_TIMEOUT_MS', 10000, 1000, 120000),
+  internalTestSecret: process.env.INTERNAL_TEST_SECRET || '',
   adminApiKey: process.env.ADMIN_API_KEY || ''
 }
 
