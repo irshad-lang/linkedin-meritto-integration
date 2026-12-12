@@ -91,6 +91,53 @@ test('LinkedIn webhook signature uses the original body bytes', () => {
   assert.equal(verifySignature(body, 'not-a-signature', secret), false);
 });
 
+test('webhook HTTP route handles GET challenge and signed POST notifications separately', async () => {
+  const app = require('../src/app');
+  const oldSecret = config.linkedin.clientSecret;
+  const oldExecute = pool.execute;
+  const secret = 'http-webhook-test-secret';
+  config.linkedin.clientSecret = secret;
+  let inserts = 0;
+  pool.execute = async (query, params) => {
+    if (query.startsWith('SELECT event_id')) return [[{ event_id: params[0] }], []];
+    assert.equal(params[5], 'IGNORED');
+    inserts += 1;
+    if (inserts > 1) throw Object.assign(new Error('duplicate'), { code: 'ER_DUP_ENTRY' });
+    return [{ affectedRows: 1 }, []];
+  };
+  const server = await new Promise((resolve) => {
+    const listening = app.listen(0, '127.0.0.1', () => resolve(listening));
+  });
+  try {
+    const url = `http://127.0.0.1:${server.address().port}/webhooks/linkedin`;
+    const challenge = await fetch(`${url}?challengeCode=test-123`);
+    assert.deepEqual(await challenge.json(), {
+      challengeCode: 'test-123',
+      challengeResponse: crypto.createHmac('sha256', secret).update('test-123').digest('hex')
+    });
+    const signed = signedRequest({
+      type: 'LEAD_ACTION', leadGenFormResponse: 'urn:li:leadGenFormResponse:test-123',
+      leadGenForm: 'urn:li:leadGenForm:1', leadType: 'SPONSORED',
+      leadAction: 'CREATED', occurredAt: 123456789
+    }, secret);
+    const send = (body, signature) => fetch(url, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-li-signature': signature }, body
+    });
+    assert.equal((await send(Buffer.concat([signed.body, Buffer.from(' ')]), signed.signature)).status, 401);
+    const first = await send(signed.body, signed.signature);
+    assert.equal(first.status, 202);
+    assert.equal((await first.json()).duplicate, false);
+    const duplicate = await send(signed.body, signed.signature);
+    assert.equal(duplicate.status, 202);
+    assert.equal((await duplicate.json()).duplicate, true);
+    assert.equal(inserts, 2);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    config.linkedin.clientSecret = oldSecret;
+    pool.execute = oldExecute;
+  }
+});
+
 test('OAuth state is bound to a same-browser, single-use cookie value', () => {
   const state = crypto.randomBytes(32).toString('base64url');
   assert.equal(readStateCookie(`other=value; linkedin_oauth_state=${state}`), state);
@@ -134,8 +181,9 @@ test('verified LinkedIn notification is persisted and duplicate events are ackno
     const signed = signedRequest(payload, secret);
     let insertCount = 0;
     config.linkedin.clientSecret = secret;
-    pool.execute = async (query) => {
+    pool.execute = async (query, params) => {
       if (query.startsWith('SELECT event_id')) return [[{ event_id: `${payload.leadGenFormResponse}_${payload.occurredAt}` }], []];
+      assert.equal(params[5], 'IGNORED');
       insertCount += 1;
       if (insertCount > 1) throw Object.assign(new Error('duplicate'), { code: 'ER_DUP_ENTRY' });
       return [{ affectedRows: 1 }, []];

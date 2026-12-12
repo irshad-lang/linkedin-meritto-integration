@@ -59,7 +59,7 @@ The MySQL client supports TLS with `DATABASE_SSL=true` and an optional trusted C
 - `POST /webhooks/linkedin` — validates `X-LI-Signature` against the exact raw body and durably stores/deduplicates notifications before responding.
 - `POST /admin/leads/:id/retry` — manually retries a failed job with `x-admin-api-key`. Meritto outcomes marked ambiguous are blocked from automatic/manual requeue until reconciled.
 
-`POST /webhooks/linkedin` acknowledges `CREATED` events for processing and records `DELETED` events as `IGNORED`; it does not delete a previously synchronized Meritto lead.
+`POST /webhooks/linkedin` records both `CREATED` and `DELETED` notifications as `IGNORED`, so the worker does not send these new records to Meritto. Existing `PENDING` or `PROCESSING` records may still be processed: stop any running worker while testing. `IGNORED` records are not automatically replayed later.
 
 ## Meritto mapping
 

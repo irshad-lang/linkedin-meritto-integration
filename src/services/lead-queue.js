@@ -1,6 +1,6 @@
 const { pool } = require('../config/database');
 
-// The webhook and the LinkedIn recovery scan share this durable admission step.
+// Store notifications without making them eligible for the Meritto worker.
 async function enqueueLead({ leadUrn, formUrn, leadType, leadAction, occurredAt }, db = pool) {
   const eventId = `${leadUrn}_${occurredAt}`;
   try {
@@ -8,7 +8,7 @@ async function enqueueLead({ leadUrn, formUrn, leadType, leadAction, occurredAt 
       `INSERT INTO linkedin_leads
         (event_id, linkedin_lead_id, lead_gen_form, lead_type, lead_action, status)
        VALUES (?, ?, ?, ?, ?, ?)`,
-      [eventId, leadUrn, formUrn, leadType, leadAction, leadAction === 'CREATED' ? 'PENDING' : 'IGNORED']
+      [eventId, leadUrn, formUrn, leadType, leadAction, 'IGNORED']
     );
     return true;
   } catch (error) {
