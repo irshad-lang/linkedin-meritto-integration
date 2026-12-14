@@ -35,6 +35,7 @@ const { pool } = require('../src/config/database');
 const { executeWithDeadlockRetry } = require('../src/config/database');
 const { encrypt } = require('../src/utils/encryption');
 const { AppError } = require('../src/utils/errors');
+const logger = require('../src/utils/logger');
 
 function signedRequest(payload, secret) {
   const body = Buffer.from(JSON.stringify(payload));
@@ -378,12 +379,16 @@ test('Meritto success sends the exact mapped body and expected credential header
     const oldFetch = global.fetch;
     const oldSecretKey = config.meritto.secretKey;
     const oldAccessKey = config.meritto.accessKey;
+    const oldApiUrl = config.meritto.apiUrl;
     config.meritto.secretKey = 'test-secret';
     config.meritto.accessKey = 'test-access';
+    config.meritto.apiUrl = 'https://api.nopaperforms.io/lead/v1/createOrUpdate';
     global.fetch = async (url, options) => {
-      assert.equal(String(url), config.meritto.apiUrl);
+      assert.equal(String(url), 'https://api.nopaperforms.io/lead/v1/createOrUpdate');
+      assert.equal(options.method, 'POST');
       assert.equal(options.headers['secret-key'], 'test-secret');
       assert.equal(options.headers['access-key'], 'test-access');
+      assert.equal(options.headers['content-type'], 'application/json');
       assert.deepEqual(JSON.parse(options.body), {
         name: 'Test LinkedIn Lead',
         email: 'test12345@gmail.com',
@@ -406,8 +411,90 @@ test('Meritto success sends the exact mapped body and expected credential header
       global.fetch = oldFetch;
       config.meritto.secretKey = oldSecretKey;
       config.meritto.accessKey = oldAccessKey;
+      config.meritto.apiUrl = oldApiUrl;
     }
   });
+
+test('Meritto 401 diagnostics log only safe body fields and credential fingerprints', async () => {
+  const oldFetch = global.fetch;
+  const oldLog = logger.error;
+  const oldSecret = config.meritto.secretKey;
+  const oldAccess = config.meritto.accessKey;
+  const logs = [];
+  const secret = '  synthetic-secret-value  ';
+  const access = 'synthetic-access-value';
+  const email = 'private-lead@example.com';
+  const phone = '9876543210';
+  const auth = 'Bearer synthetic-authorization-token';
+  config.meritto.secretKey = secret;
+  config.meritto.accessKey = access;
+  logger.error = (entry) => logs.push(entry);
+  const lead = { name: 'Test Lead', email, phone };
+  try {
+    global.fetch = async () => Response.json({
+      status: false, message: `Failure: ${secret} ${access} ${email} ${phone} ${auth}`,
+      headers: { authorization: auth, 'secret-key': secret, 'access-key': access },
+      email, phone
+    }, { status: 401 });
+    await assert.rejects(sendToMeritto(lead), { code: 'MERITTO_HTTP_401', retryable: false });
+    assert.equal(logs.length, 1);
+    assert.deepEqual(logs[0], {
+      operation: 'meritto_unauthorized_diagnostics',
+      httpStatus: 401,
+      responseBody: { kind: 'json', status: false },
+      credentials: {
+        secret: { present: true, trimmedLength: secret.trim().length,
+          sha256: crypto.createHash('sha256').update(secret).digest('hex') },
+        access: { present: true, trimmedLength: access.trim().length,
+          sha256: crypto.createHash('sha256').update(access).digest('hex') }
+      }
+    });
+    const serialized = JSON.stringify(logs);
+    for (const forbidden of [secret, secret.trim(), access, email, phone, auth]) {
+      assert.equal(serialized.includes(forbidden), false);
+    }
+    global.fetch = async () => Response.json({ status: false, message: 'Invalid credentials' }, { status: 401 });
+    await assert.rejects(sendToMeritto(lead), { code: 'MERITTO_HTTP_401' });
+    assert.deepEqual(logs[1].responseBody, { kind: 'json', status: false, message: 'invalid_credentials' });
+    global.fetch = async () => new Response('x'.repeat(4097), { status: 401 });
+    await assert.rejects(sendToMeritto(lead), { code: 'MERITTO_HTTP_401' });
+    assert.deepEqual(logs[2].responseBody, { kind: 'too_large' });
+    global.fetch = async () => new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array(2048));
+        controller.enqueue(new Uint8Array(2049));
+        controller.close();
+      }
+    }), { status: 401 });
+    await assert.rejects(sendToMeritto(lead), {
+      code: 'MERITTO_HTTP_401',
+      message: 'Meritto rejected the lead with HTTP 401',
+      retryable: false,
+      ambiguous: false
+    });
+    assert.deepEqual(logs[3].responseBody, { kind: 'too_large' });
+    global.fetch = async () => new Response(new ReadableStream({
+      pull(controller) { controller.error(new Error('synthetic read failure')); }
+    }), { status: 401 });
+    await assert.rejects(sendToMeritto(lead), {
+      code: 'MERITTO_HTTP_401',
+      message: 'Meritto rejected the lead with HTTP 401',
+      retryable: false,
+      ambiguous: false
+    });
+    assert.deepEqual(logs[4].responseBody, { kind: 'unavailable' });
+    global.fetch = async () => new Response(`${email} ${phone} ${secret}`, { status: 401 });
+    await assert.rejects(sendToMeritto(lead), { code: 'MERITTO_HTTP_401' });
+    assert.deepEqual(logs[5].responseBody, { kind: 'unrecognized' });
+    logger.error = () => { throw new Error('logging unavailable'); };
+    await assert.rejects(sendToMeritto(lead), { code: 'MERITTO_HTTP_401' });
+  } finally {
+    global.fetch = oldFetch;
+    logger.error = oldLog;
+    config.meritto.secretKey = oldSecret;
+    config.meritto.accessKey = oldAccess;
+  }
+});
 
 test('Meritto throttling, timeouts and unconfirmed responses require reconciliation', async () => {
     const oldFetch = global.fetch;

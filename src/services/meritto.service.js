@@ -1,5 +1,60 @@
 const config = require('../config/env');
 const { AppError } = require('../utils/errors');
+const { createHash } = require('node:crypto');
+const logger = require('../utils/logger');
+
+// Temporary authentication diagnostics. Never log the response or credentials verbatim.
+function credentialDiagnostics(value) {
+  const present = typeof value === 'string' && value.length > 0;
+  return {
+    present,
+    trimmedLength: present ? value.trim().length : 0,
+    sha256: present ? createHash('sha256').update(value, 'utf8').digest('hex') : null
+  };
+}
+
+async function summarizeUnauthorizedBody(response) {
+  const limit = 4096;
+  if (!response.body) return { kind: 'empty' };
+  const reader = response.body.getReader();
+  const chunks = [];
+  let size = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > limit) {
+        void reader.cancel().catch(() => {});
+        return { kind: 'too_large' };
+      }
+      chunks.push(Buffer.from(value));
+    }
+    const text = Buffer.concat(chunks).toString('utf8');
+    if (!text) return { kind: 'empty' };
+    let parsed;
+    try { parsed = JSON.parse(text); } catch { return { kind: 'unrecognized' }; }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { kind: 'unrecognized' };
+    }
+    // Only fixed, explicitly recognized messages can leave this function.
+    const messages = new Map([
+      ['unauthorized', 'unauthorized'],
+      ['invalid credentials', 'invalid_credentials'],
+      ['invalid access key', 'invalid_access_key'],
+      ['invalid secret key', 'invalid_secret_key']
+    ]);
+    const message = typeof parsed.message === 'string'
+      ? messages.get(parsed.message.trim().toLowerCase()) : undefined;
+    return {
+      kind: 'json',
+      ...(typeof parsed.status === 'boolean' ? { status: parsed.status } : {}),
+      ...(message ? { message } : {})
+    };
+  } finally {
+    reader.releaseLock();
+  }
+}
 
 function normalizePhone(phone, configuredDialCode) {
   if (typeof phone !== 'string' || !phone.trim()) {
@@ -100,6 +155,23 @@ async function postLead(url, body) {
       `Meritto returned HTTP ${response.status}; CRM outcome requires reconciliation`,
       { ambiguous: true }
     );
+  }
+  if (response.status === 401) {
+    // Diagnostics must never change the outcome of the original request.
+    try {
+      let responseBody;
+      try { responseBody = await summarizeUnauthorizedBody(response); }
+      catch { responseBody = { kind: 'unavailable' }; }
+      logger.error({
+        operation: 'meritto_unauthorized_diagnostics',
+        httpStatus: response.status,
+        responseBody,
+        credentials: {
+          secret: credentialDiagnostics(config.meritto.secretKey),
+          access: credentialDiagnostics(config.meritto.accessKey)
+        }
+      });
+    } catch { /* Preserve the existing HTTP error even if diagnostics fail. */ }
   }
   if (!response.ok) {
     throw new AppError(
