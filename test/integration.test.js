@@ -386,9 +386,11 @@ test('Meritto success sends the exact mapped body and expected credential header
     global.fetch = async (url, options) => {
       assert.equal(String(url), 'https://api.nopaperforms.io/lead/v1/createOrUpdate');
       assert.equal(options.method, 'POST');
-      assert.equal(options.headers['secret-key'], 'test-secret');
-      assert.equal(options.headers['access-key'], 'test-access');
-      assert.equal(options.headers['content-type'], 'application/json');
+      assert.ok(options.headers instanceof Headers);
+      assert.equal(options.headers.get('secret-key'), 'test-secret');
+      assert.equal(options.headers.get('access-key'), 'test-access');
+      assert.equal(options.headers.get('content-type'), 'application/json');
+      assert.equal(options.headers.get('accept'), 'application/json');
       assert.deepEqual(JSON.parse(options.body), {
         name: 'Test LinkedIn Lead',
         email: 'test12345@gmail.com',
@@ -414,6 +416,47 @@ test('Meritto success sends the exact mapped body and expected credential header
       config.meritto.apiUrl = oldApiUrl;
     }
   });
+
+test('Meritto header diagnostics fingerprint normalized headers without logging credentials', async () => {
+  const original = { fetch: global.fetch, info: logger.info,
+    secret: config.meritto.secretKey, access: config.meritto.accessKey };
+  const secret = '  synthetic-header-secret  ';
+  const access = 'synthetic-header-access';
+  const logs = [];
+  config.meritto.secretKey = secret;
+  config.meritto.accessKey = access;
+  logger.info = (entry) => logs.push(entry);
+  const lead = { name: 'Test Lead', email: 'lead@example.com', phone: '9876543210' };
+  global.fetch = async (_url, options) => {
+    assert.equal(options.headers.get('secret-key'), secret.trim());
+    assert.equal(options.headers.get('access-key'), access);
+    return Response.json({ status: true, data: { lead_id: 'synthetic-lead-id' } });
+  };
+  try {
+    await sendToMeritto(lead);
+    const digest = (value) => crypto.createHash('sha256').update(value, 'utf8').digest('hex');
+    assert.deepEqual(logs, [{
+      operation: 'meritto_request_header_diagnostics',
+      headers: {
+        secret: { present: true, length: secret.trim().length, sha256: digest(secret.trim()) },
+        access: { present: true, length: access.length, sha256: digest(access) }
+      }
+    }]);
+    assert.notEqual(logs[0].headers.secret.sha256, digest(secret));
+    assert.equal(logs[0].headers.access.sha256, digest(access));
+    const serialized = JSON.stringify(logs);
+    for (const forbidden of [secret, secret.trim(), access, lead.email, lead.phone]) {
+      assert.equal(serialized.includes(forbidden), false);
+    }
+    logger.info = () => { throw new Error('logging unavailable'); };
+    assert.deepEqual(await sendToMeritto(lead), { status: 200, leadId: 'synthetic-lead-id' });
+  } finally {
+    global.fetch = original.fetch;
+    logger.info = original.info;
+    config.meritto.secretKey = original.secret;
+    config.meritto.accessKey = original.access;
+  }
+});
 
 test('Meritto 401 diagnostics log only safe body fields and credential fingerprints', async () => {
   const oldFetch = global.fetch;

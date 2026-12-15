@@ -123,14 +123,30 @@ async function sendToMeritto(lead, runRequest = (_email, send) => send()) {
 async function postLead(url, body) {
   let response;
   try {
+    const headers = new Headers({
+      'secret-key': config.meritto.secretKey,
+      'access-key': config.meritto.accessKey,
+      'content-type': 'application/json',
+      accept: 'application/json'
+    });
+    // Temporary: compare these fingerprints with the existing 401 diagnostics.
+    try {
+      const describe = (name) => {
+        const value = headers.get(name);
+        return {
+          present: headers.has(name),
+          length: value === null ? 0 : value.length,
+          sha256: value === null ? null : createHash('sha256').update(value, 'utf8').digest('hex')
+        };
+      };
+      logger.info({
+        operation: 'meritto_request_header_diagnostics',
+        headers: { secret: describe('secret-key'), access: describe('access-key') }
+      });
+    } catch { /* Logging must not prevent the request. */ }
     response = await fetch(url, {
       method: 'POST',
-      headers: {
-        'secret-key': config.meritto.secretKey,
-        'access-key': config.meritto.accessKey,
-        'content-type': 'application/json',
-        accept: 'application/json'
-      },
+      headers,
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(config.httpTimeoutMs)
     });
